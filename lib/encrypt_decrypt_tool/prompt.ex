@@ -1,19 +1,13 @@
 defmodule EncryptDecryptTool.Prompt do
   @moduledoc """
-  Resolves the encryption passphrase with precedence: `--password` flag
-  (least safe — visible in shell history/process list, warned about) >
-  `EDT_PASSWORD` env var > `password:` in a config file > interactive
-  hidden prompt. See `EncryptDecryptTool.Config.default_password/1` for the
-  config-file/env-var lookup.
+  Resolves the encryption passphrase: `--password` flag (warned about —
+  visible in shell history/process list) > `EDT_PASSWORD` env var >
+  `password:` in a config file > interactive hidden prompt.
   """
 
   alias EncryptDecryptTool.Config
 
-  @doc """
-  Resolves a password from a CLI flag, an env var, a config file, then
-  finally a hidden prompt. `project_dir` is the `--dir` in effect, if any,
-  so a `.edt.exs` there can set a project-specific default password.
-  """
+  @doc "Resolves a password for `project_dir` (its `.edt.exs`, if any) via the precedence above."
   def resolve(flag_value, prompt_text \\ "Password: ", project_dir \\ nil)
 
   def resolve(flag_value, _prompt_text, _project_dir) when is_binary(flag_value) do

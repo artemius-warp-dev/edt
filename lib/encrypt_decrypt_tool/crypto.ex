@@ -1,20 +1,11 @@
 defmodule EncryptDecryptTool.Crypto do
   @moduledoc """
   Password-based file encryption: AES-256-GCM with a PBKDF2-HMAC-SHA256
-  derived key. Both primitives come from Erlang's built-in `:crypto` — no
-  external crypto dependency.
+  derived key, via Erlang's built-in `:crypto`.
 
-  File format (all fields but ciphertext fixed-length, big-endian):
-
-      "EDT1" (4 bytes magic) | salt (16 bytes) | iv (12 bytes) | tag (16 bytes) | ciphertext
-
-  The magic bytes, salt and iv are passed as AEAD associated data (AAD), so
-  tampering with any of them (not just the ciphertext) invalidates the GCM
-  tag and decryption fails closed.
-
-  Note: PBKDF2 is CPU-hard, not memory-hard. Argon2 would resist GPU/ASIC
-  cracking better; left as a documented future improvement (see README) to
-  avoid pulling in a NIF/Rust dependency for a first version.
+  File format: `"EDT1" magic (4B) | salt (16B) | iv (12B) | tag (16B) | ciphertext`.
+  Magic, salt and iv are passed as AEAD associated data, so tampering with
+  any of them invalidates the GCM tag and decryption fails closed.
   """
 
   @magic "EDT1"

@@ -1,23 +1,17 @@
 defmodule EncryptDecryptTool.Delivery do
   @moduledoc """
   Emails a Google Drive download link via SMTP (Swoosh + gen_smtp). Only
-  ever a link, never the encrypted file itself as an attachment — Gmail
-  (and most providers) caps attachments around 25MB, which is exactly the
-  limit `push`'s Google Drive upload exists to get past; mailing the file
-  itself would defeat the point.
+  ever a link, never the encrypted file as an attachment — that would defeat
+  the point of using Drive to get past Gmail's ~25MB attachment cap.
   """
   import Swoosh.Email
 
   alias EncryptDecryptTool.{Config, Mailer}
 
   @doc """
-  Emails `link` (from `EncryptDecryptTool.GoogleDrive.upload_and_share/2`)
-  to `to`. Returns `:ok` or `{:error, reason}`.
-
-  Requires SMTP settings to be resolvable via `EncryptDecryptTool.Config`
-  (env vars, the project config file, or the user config file) — see that
-  module's docs. Pass `project_dir: dir` in `opts` (as `push` does) so a
-  `.edt.exs` there can override SMTP settings.
+  Emails `link` to `to`. Requires SMTP settings resolvable via
+  `EncryptDecryptTool.Config`; pass `project_dir: dir` in `opts` so a
+  `.edt.exs` there can override them.
   """
   def send_link(link, to, opts \\ []) do
     subject = opts[:subject] || "Encrypted archive (download link)"

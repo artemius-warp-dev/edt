@@ -91,7 +91,12 @@ defmodule EncryptDecryptTool.ConfigTest do
   test "google_drive_settings/1 reads project file, user file, and env vars with the usual precedence",
        %{root: root} do
     user_config = Path.join(root, "user.exs")
-    File.write!(user_config, ~s(%{google_client_id: "user-id", google_drive_folder_id: "user-folder"}))
+
+    File.write!(
+      user_config,
+      ~s(%{google_client_id: "user-id", google_drive_folder_id: "user-folder"})
+    )
+
     System.put_env("EDT_CONFIG_FILE", user_config)
 
     project_dir = Path.join(root, "project")

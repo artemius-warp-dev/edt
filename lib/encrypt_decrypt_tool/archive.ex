@@ -1,17 +1,11 @@
 defmodule EncryptDecryptTool.Archive do
-  @moduledoc """
-  Zip a folder / unzip an archive using Erlang's built-in `:zip` module —
-  no external dependency needed for this part.
-  """
+  @moduledoc "Zip a folder / unzip an archive using Erlang's built-in `:zip`."
 
   @doc """
-  Zips `dir` into `out` (a .zip path). Returns `{:ok, out}` or `{:error, reason}`.
-
-  `exclude` is a list of gitignore-style glob patterns (see
-  `EncryptDecryptTool.Config.exclude_patterns/0`) evaluated relative to
-  `dir`: a pattern with no `/` matches its basename at any depth (e.g.
-  `"deps"` skips `deps/` wherever it appears), a pattern containing `/` is
-  anchored to `dir`. Matching a directory excludes everything under it.
+  Zips `dir` into `out`. `exclude` is a list of glob patterns relative to
+  `dir` (see `EncryptDecryptTool.Config.exclude_patterns/0`) — a pattern with
+  no `/` matches its basename at any depth, one containing `/` is anchored to
+  `dir`. Matching a directory excludes everything under it.
   """
   def pack(dir, out, exclude \\ []) do
     dir = Path.expand(dir)
@@ -42,7 +36,7 @@ defmodule EncryptDecryptTool.Archive do
     end
   end
 
-  @doc "Extracts `zip_path` into `out_dir`. Returns `{:ok, [paths]}` or `{:error, reason}`."
+  @doc "Extracts `zip_path` into `out_dir`."
   def unpack(zip_path, out_dir) do
     if not File.regular?(zip_path) do
       {:error, "not a file: #{zip_path}"}

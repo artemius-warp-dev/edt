@@ -1,45 +1,19 @@
 defmodule EncryptDecryptTool.GoogleDrive do
   @moduledoc """
-  Uploads a file directly to Google Drive via the official generated API
-  client (`GoogleApi.Drive`, a `:git` dependency pinned to a specific commit
-  of https://github.com/googleapis/elixir-google-api — not on hex under a
-  version we've pinned to yet). No `rclone` install/config needed.
+  Uploads/downloads files via the Google Drive v3 API.
 
-  `GoogleApi.Drive` only executes already-authenticated requests; it has no
-  opinion on how you get a token. Auth here is OAuth2's standard "Desktop
-  app" flow (the loopback IP redirect from RFC 8252): `edt drive-auth`
-  starts a one-shot HTTP listener on `127.0.0.1`, prints an
-  `accounts.google.com` URL to open, and waits for Google to redirect the
-  browser back to that local port with an authorization code — no `plug`/
-  `cowboy`/`bandit` dependency needed for a single request, just a raw
-  `:gen_tcp` listener. That code is exchanged for a refresh token. The
-  resulting refresh token is long-lived (until revoked) and gets exchanged
-  for a short-lived access token on every upload — see README for the
-  one-time Google Cloud Console setup this still requires.
+  Auth is OAuth2's "Desktop app" loopback flow (RFC 8252): `authorize/3`
+  opens a raw `:gen_tcp` listener on `127.0.0.1`, prints a consent URL, and
+  waits for Google's redirect carrying the authorization code — no
+  webserver dependency needed for one request. The resulting refresh token
+  is long-lived; each call exchanges it for a short-lived access token.
 
-  This needs a browser that can reach `127.0.0.1` on the machine running
-  `edt` — fine locally, and fine over SSH with `-L PORT:localhost:PORT`
-  (pass `--port` to pin one), but unlike a device-code flow it can't be
-  approved from a *different*, browser-less device.
-
-  The actual file upload does NOT go through the generated client's
-  `Files.drive_files_create_iodata/5` — that call is broken with any Tesla
-  release from 1.18.2 on. `google_gax` (last published 2021, its GitHub
-  repo has no tags to track for a fix) builds the multipart body via
-  `Tesla.Multipart.add_field(body, :metadata, ...)`, passing an *atom*
-  field name; Tesla 1.18.2 added strict `Content-Disposition` validation
-  (fixing CVE-2026-48598, multipart part smuggling) that requires a
-  binary and raises `FunctionClauseError` on anything else. There's no
-  newer `google_gax` to pin instead, and downgrading Tesla below 1.18.2
-  would reintroduce that CVE for every Tesla user in the app, not just
-  this one call — not a trade worth making. So `create_file/4` below
-  builds the Drive v3 multipart-upload request by hand instead (a `POST
-  .../upload/drive/v3/files?uploadType=multipart` with a raw
-  `multipart/related` body — two parts, JSON metadata then file bytes,
-  per Drive's own docs), the same way `authorize/3` already hand-rolls the
-  OAuth2 calls. `Permissions.drive_permissions_create/3` still goes
-  through the generated client for sharing — that one sends a plain JSON
-  body, not multipart, so it isn't affected.
+  File upload/update is a hand-built multipart request rather than the
+  generated `GoogleApi.Drive` client's own call, which is broken on Tesla
+  >= 1.18.2 (`google_gax`, unmaintained since 2021, passes an atom where
+  Tesla now requires a string for `Content-Disposition`). Sharing
+  (`Permissions.drive_permissions_create/3`) sends plain JSON, so it isn't
+  affected and still uses the generated client.
   """
 
   alias EncryptDecryptTool.Config
@@ -65,12 +39,7 @@ defmodule EncryptDecryptTool.GoogleDrive do
   # file. 10 minutes is generous without being effectively unbounded.
   @transfer_opts [receive_timeout: :timer.minutes(10), connect_options: [timeout: 30_000]]
 
-  @doc """
-  The Drive file ID `upload_file/2`/`upload_and_share/2` last wrote for
-  `dir` (via `#{@state_filename}` inside it), or `nil` if `dir` has never
-  been pushed to (or is `nil`, or that file was removed). Used by `pull`
-  to find the right file without being told the ID again.
-  """
+  @doc "The Drive file ID last written to `dir`'s `#{@state_filename}`, or `nil`."
   def remembered_file_id(nil), do: nil
 
   def remembered_file_id(dir) do
@@ -96,12 +65,9 @@ defmodule EncryptDecryptTool.GoogleDrive do
   end
 
   @doc """
-  Runs the OAuth2 "Desktop app" loopback flow for a one-time setup: opens a
-  local listener on `127.0.0.1` (pass `port` to pin one, e.g. for an SSH
-  tunnel — otherwise the OS picks a free one), prints the Google
-  authorization URL to visit, and waits for the browser redirect carrying
-  the authorization code. Exchanges that for a refresh token. Returns
-  `{:ok, refresh_token}` — to be saved into config — or `{:error, reason}`.
+  One-time OAuth2 "Desktop app" loopback setup: opens `127.0.0.1:port` (0 =
+  random free port), prints the authorization URL, waits for the browser
+  redirect, and exchanges the code for a refresh token.
   """
   def authorize(client_id, client_secret, port \\ nil) do
     with {:ok, socket, port} <- listen(port || 0) do
@@ -128,23 +94,14 @@ defmodule EncryptDecryptTool.GoogleDrive do
   end
 
   @doc """
-  Uploads `path` into `opts[:folder_id]` (or Drive's config `folder_id`, or
-  Drive's own root "My Drive" if neither is set), keeping its basename.
-  Returns `{:ok, file_id}` or `{:error, reason}`.
+  Uploads `path` into `opts[:folder_id]` (or Drive's root). With
+  `opts[:project_dir]`, this upserts: the first call creates a file and
+  remembers its ID in `#{@state_filename}`; later calls for the same
+  directory update that file in place instead of creating a new one. Pass
+  `opts[:file_id]` to target a specific existing file instead.
 
-  When `opts[:project_dir]` is given (as `push` does), this is an
-  *upsert*, not always a fresh upload: the first call creates a new Drive
-  file and remembers its ID in `#{@state_filename}` inside that directory;
-  every later call for the same directory finds that ID and updates the
-  same file's content in place instead of creating another one — the
-  Drive counterpart to `git push`ing to an already-known remote. Pass
-  `opts[:file_id]` to point at (and start remembering) a specific existing
-  file instead — e.g. one a teammate already created and shared with you.
-
-  Loads the whole file into memory for a single multipart request — fine
-  for the multi-hundred-MB archives this is meant to replace Gmail's
-  ~25MB attachment cap for, but there's no chunked/resumable upload for
-  multi-GB archives yet (Drive supports it; this doesn't implement it).
+  Loads the whole file into memory for one multipart request — no
+  chunked/resumable upload for multi-GB archives.
   """
   def upload_file(path, opts \\ []) do
     with {:ok, token, folder_id} <- prepare(path, opts),
@@ -155,15 +112,9 @@ defmodule EncryptDecryptTool.GoogleDrive do
   end
 
   @doc """
-  Uploads `path` (same rules as `upload_file/2`, including the
-  directory-based upsert behavior) then, only the first time (a fresh
-  file doesn't need re-sharing on every update), grants "anyone with the
-  link can view" access to it. Returns `{:ok, %{file_id: file_id, link:
-  link}}` or `{:error, reason}`.
-
-  Sharing this openly (rather than to one specific Google account) is only
-  reasonable because the file itself stays opaque ciphertext — the real
-  protection is still the encryption password, not who can reach the link.
+  Like `upload_file/2`, then grants "anyone with the link can view" — only
+  on first creation, not on every update. Returns `{:ok, %{file_id:, link:}}`.
+  Sharing openly is safe because the file itself stays opaque ciphertext.
   """
   def upload_and_share(path, opts \\ []) do
     with {:ok, token, folder_id} <- prepare(path, opts),
@@ -216,12 +167,7 @@ defmodule EncryptDecryptTool.GoogleDrive do
     end
   end
 
-  @doc """
-  Downloads the Drive file `file_id` to `opts[:out]`, the counterpart to
-  `upload_file/2`. Loads the whole response into memory before writing it
-  out (same trade-off as the upload path). Returns `{:ok, out_path}` or
-  `{:error, reason}`.
-  """
+  @doc "Downloads Drive file `file_id` to `opts[:out]`, loading it fully into memory first."
   def download_file(file_id, opts \\ []) do
     out_path = opts[:out]
 
@@ -233,20 +179,17 @@ defmodule EncryptDecryptTool.GoogleDrive do
   end
 
   @doc """
-  Finds a Drive file by its exact name (case-sensitive) — the counterpart
-  to `push`'s `name:` option, so `pull` can be pointed at a file by the
-  name `push` gave it instead of its opaque Drive file ID. Only searches
-  files this app itself created/can see (the `drive.file` scope already
-  limits this — it isn't a search over your whole Drive). Returns
-  `{:ok, file_id}`, or `{:error, reason}` if there's no match or more than
-  one (a real Drive file ID is unambiguous; a name isn't guaranteed to
-  be — Drive allows duplicate names).
+  Finds a Drive file by its exact (case-sensitive) name, among files this
+  app can see. Errors on no match or more than one — Drive allows
+  duplicate names, so a match isn't guaranteed unique.
   """
   def find_file_by_name(name, opts \\ []) do
     with {:ok, token} <- get_access_token(opts) do
       query = "name = '#{escape_query(name)}' and trashed = false"
-      url = "https://www.googleapis.com/drive/v3/files?" <>
-        URI.encode_query(%{"q" => query, "fields" => "files(id,name)"})
+
+      url =
+        "https://www.googleapis.com/drive/v3/files?" <>
+          URI.encode_query(%{"q" => query, "fields" => "files(id,name)"})
 
       case Req.get(url, [headers: [{"authorization", "Bearer #{token}"}]] ++ @transfer_opts) do
         {:ok, %{status: status, body: %{"files" => []}}} when status in 200..299 ->
@@ -404,8 +347,11 @@ defmodule EncryptDecryptTool.GoogleDrive do
     case Permissions.drive_permissions_create(connection, file_id,
            body: %Permission{type: "anyone", role: "reader"}
          ) do
-      {:ok, %Permission{}} -> {:ok, :shared}
-      {:error, reason} -> {:error, "could not make the Drive file link-shareable: #{inspect(reason)}"}
+      {:ok, %Permission{}} ->
+        {:ok, :shared}
+
+      {:error, reason} ->
+        {:error, "could not make the Drive file link-shareable: #{inspect(reason)}"}
     end
   end
 
