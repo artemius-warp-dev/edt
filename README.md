@@ -16,6 +16,35 @@ mix deps.get
 mix escript.build     # produces ./edt
 ```
 
+The escript is a single file, but it still shells out to `escript` at
+runtime (`#!/usr/bin/env escript`), which only exists if Erlang/OTP is
+installed — fine for local dev, but a fresh server usually doesn't have it
+and `./edt` fails with `escript: No such file or directory`.
+
+### Deploying to a server with no Erlang installed
+
+```bash
+mix deps.get
+mix edt.standalone     # produces ./edt-standalone (bundles ERTS)
+```
+
+That's a single self-extracting file — no tar/untar, no hunting for
+`bin/edt` inside a release directory:
+
+```bash
+scp edt-standalone you@server:~/edt
+ssh you@server '~/edt push --dir .'
+```
+
+The first run unpacks the bundled release into `~/.cache/edt/` (override
+with `$EDT_CACHE_DIR`); later runs reuse that and skip straight to exec.
+
+Under the hood this builds the same release as `MIX_ENV=prod mix release`
+(output at `_build/prod/rel/edt/`, a directory with `bin/edt`, the app, and
+a bundled ERTS) and wraps it into one file. Either way, it must be built
+for the same OS/architecture as the target (e.g. build on a Linux x86_64
+box to deploy to a Linux x86_64 server); it isn't a cross-compiler.
+
 ## Commands
 
 ```

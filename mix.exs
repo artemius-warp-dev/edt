@@ -8,7 +8,9 @@ defmodule EncryptDecryptTool.MixProject do
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      escript: escript()
+      escript: escript(),
+      releases: releases(),
+      preferred_cli_env: [release: :prod, "edt.standalone": :prod]
     ]
   end
 
@@ -25,6 +27,54 @@ defmodule EncryptDecryptTool.MixProject do
       main_module: EncryptDecryptTool.CLI,
       name: "edt"
     ]
+  end
+
+  # `mix escript.build` needs `escript` (i.e. an Erlang/OTP install) on the
+  # target machine, which a fresh server won't have. This release bundles
+  # ERTS instead, so `MIX_ENV=prod mix release` produces a directory
+  # (_build/prod/rel/edt) with everything needed to run `bin/edt` on a
+  # target with no Erlang installed at all — copy the whole directory over.
+  defp releases do
+    [
+      edt: [
+        include_erts: true,
+        include_src: false,
+        steps: [:assemble, &wrap_cli_entrypoint/1]
+      ]
+    ]
+  end
+
+  # `mix release` generates bin/edt as a control script (start/stop/eval/
+  # remote/...) with no built-in way to pass CLI-style args straight
+  # through — it needs `eval "EXPR"` with the Elixir expression as a single
+  # string. Rename the generated script and put a thin wrapper in its place
+  # that forwards argv into EncryptDecryptTool.CLI.main/1 via `eval`, so
+  # `bin/edt push --dir .` keeps working exactly like the escript did.
+  #
+  # `eval` boots a fresh VM WITHOUT starting any OTP application (not even
+  # ours or its deps) — unlike the escript, which auto-starts :app before
+  # calling main/1. Without this, :req's own Finch pool (registered under
+  # its :req application) never starts and any HTTP call blows up with
+  # "unknown registry: Req.Finch". So start the app (and transitively its
+  # deps) ourselves before calling main/1.
+  defp wrap_cli_entrypoint(release) do
+    bin_dir = Path.join(release.path, "bin")
+    name = Atom.to_string(release.name)
+    generated = Path.join(bin_dir, name)
+    runner = Path.join(bin_dir, "#{name}.runner")
+
+    File.rename!(generated, runner)
+
+    File.write!(generated, """
+    #!/bin/sh
+    set -e
+    SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+    exec "$SELF_DIR/#{name}.runner" eval "Application.ensure_all_started(:encrypt_decrypt_tool); EncryptDecryptTool.CLI.main(System.argv())" "$@"
+    """)
+
+    File.chmod!(generated, 0o755)
+
+    release
   end
 
   # Run "mix help deps" to learn about dependencies.

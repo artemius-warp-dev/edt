@@ -28,6 +28,9 @@ encrypt_decrypt_tool-*.tar
 # The built escript binary.
 /edt
 
+# The built self-extracting standalone binary (see `mix edt.standalone`).
+/edt-standalone
+
 # The real secrets config lives at ~/.config/encrypt_decrypt_tool/config.exs,
 # outside this repo — but just in case a local copy/symlink ends up in here:
 /local.config.exs
