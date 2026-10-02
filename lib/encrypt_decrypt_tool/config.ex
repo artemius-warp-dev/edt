@@ -36,6 +36,61 @@ defmodule EncryptDecryptTool.Config do
       %{}
   end
 
+  @doc """
+  Writes string `settings` (a keyword list) into the user config file,
+  creating it (mode 0600) if absent. An existing `key: "..."` entry is
+  replaced in place and a missing key is appended, so comments and other
+  keys survive. The result is re-read to verify it; if that fails the
+  original file is restored. Returns `{:ok, path}` or `{:error, reason}`.
+  """
+  def put_user_settings(settings) do
+    p = path()
+    original = if File.exists?(p), do: File.read!(p)
+    updated = Enum.reduce(settings, original, fn {k, v}, acc -> upsert_entry(acc, k, v) end)
+
+    with :ok <- File.mkdir_p(Path.dirname(p)),
+         :ok <- File.write(p, updated),
+         :ok <- File.chmod(p, 0o600) do
+      written = file()
+
+      if Enum.all?(settings, fn {k, v} -> Map.get(written, k) == v end) do
+        {:ok, p}
+      else
+        if original, do: File.write!(p, original), else: File.rm(p)
+        {:error, "could not update #{p} automatically — edit it by hand"}
+      end
+    else
+      {:error, reason} -> {:error, "could not write #{p}: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp upsert_entry(nil, key, value), do: "%{\n  #{key}: #{inspect(value)}\n}\n"
+
+  defp upsert_entry(contents, key, value) do
+    entry = ~r/(^|[\s,{])#{key}:\s*"(?:[^"\\]|\\.)*"/
+    closing_brace = Regex.run(~r/}\s*$/, contents, return: :index)
+
+    cond do
+      Regex.match?(entry, contents) ->
+        Regex.replace(entry, contents, fn _, lead -> "#{lead}#{key}: #{inspect(value)}" end,
+          global: false
+        )
+
+      # Append before the map's closing brace, adding a comma after the
+      # previous entry unless the map is empty or already ends with one.
+      closing_brace ->
+        [{pos, _}] = closing_brace
+        head = contents |> binary_part(0, pos) |> String.trim_trailing()
+        sep = if String.ends_with?(head, ["{", ","]), do: "", else: ","
+        "#{head}#{sep}\n  #{key}: #{inspect(value)}\n}\n"
+
+      # Not a shape we recognise — leave it; put_user_settings/1's
+      # verification then reports it can't update the file.
+      true ->
+        contents
+    end
+  end
+
   # Project file wins over user file; env vars (handled by each getter) win over both.
   defp merged(project_dir), do: Map.merge(file(), project_file(project_dir))
 

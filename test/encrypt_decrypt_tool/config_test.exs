@@ -151,6 +151,71 @@ defmodule EncryptDecryptTool.ConfigTest do
     assert Config.default_password() == nil
   end
 
+  describe "put_user_settings/1" do
+    test "creates the user config file (mode 0600) when absent", %{root: root} do
+      path = Path.join([root, "nested", "config.exs"])
+      System.put_env("EDT_CONFIG_FILE", path)
+
+      assert {:ok, ^path} = Config.put_user_settings(google_refresh_token: "tok")
+      assert Config.google_drive_settings().refresh_token == "tok"
+      assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+    end
+
+    test "replaces existing keys in place and appends missing ones, keeping comments",
+         %{root: root} do
+      path = Path.join(root, "config.exs")
+      System.put_env("EDT_CONFIG_FILE", path)
+
+      File.write!(path, """
+      # my settings
+      %{
+        google_client_id: "id",
+        google_refresh_token: "old\\\"token", # inline note
+        smtp_host: "smtp.example.com"
+      }
+      """)
+
+      assert {:ok, _} =
+               Config.put_user_settings(
+                 google_client_id: "id",
+                 google_refresh_token: "new",
+                 google_client_secret: "secret"
+               )
+
+      contents = File.read!(path)
+      assert contents =~ "# my settings"
+      assert contents =~ "# inline note"
+      refute contents =~ "old"
+
+      assert %{
+               google_client_id: "id",
+               google_client_secret: "secret",
+               google_refresh_token: "new",
+               smtp_host: "smtp.example.com"
+             } = Config.file()
+    end
+
+    test "appends into an empty map", %{root: root} do
+      path = Path.join(root, "config.exs")
+      System.put_env("EDT_CONFIG_FILE", path)
+      File.write!(path, "%{}\n")
+
+      assert {:ok, _} = Config.put_user_settings(google_refresh_token: "tok")
+      assert Config.file() == %{google_refresh_token: "tok"}
+    end
+
+    test "leaves a file it can't safely edit untouched", %{root: root} do
+      path = Path.join(root, "config.exs")
+      System.put_env("EDT_CONFIG_FILE", path)
+      original = "Map.new(google_refresh_token: \"old\")\n"
+      File.write!(path, original)
+
+      assert {:error, reason} = Config.put_user_settings(google_refresh_token: "new")
+      assert reason =~ "edit it by hand"
+      assert File.read!(path) == original
+    end
+  end
+
   defp tmp_path do
     path = Path.join(System.tmp_dir!(), "edt-config-test-#{System.unique_integer([:positive])}")
     File.mkdir_p!(path)

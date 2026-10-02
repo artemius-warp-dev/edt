@@ -52,7 +52,7 @@ edt pack     --dir DIR [--out FILE.zip]
 edt unpack   --zip FILE.zip [--out DIR]
 edt encrypt  FILE [--out FILE.enc] [--password PASS]
 edt decrypt  FILE.enc [--out FILE] [--password PASS]
-edt drive-auth --client-id ID --client-secret SECRET [--port PORT]
+edt drive-auth [--client-id ID --client-secret SECRET] [--port PORT]
 edt push  --dir DIR [--folder FOLDER_ID] [--file-id ID] [--password PASS]
           [--to EMAIL] [--subject S] [--keep]
 edt pull  --dir DIR [--name NAME | --file-id ID] [--password PASS] [--keep]
@@ -83,7 +83,8 @@ One-time, per person (not per project).
 1. **Google Cloud Console** ([console.cloud.google.com](https://console.cloud.google.com/)):
    create a project, enable the **Google Drive API**, configure the **OAuth
    consent screen** (User type: External, fill required fields, add
-   yourself as a test user, leave Publishing status as Testing), then
+   yourself as a test user, then **Publish app** so tokens don't expire
+   weekly — see step 3), then
    **Credentials → Create Credentials → OAuth client ID**, type **Desktop
    app**. Copy the Client ID and Client Secret it shows you.
 
@@ -93,25 +94,34 @@ One-time, per person (not per project).
    ./edt drive-auth --client-id YOUR_CLIENT_ID --client-secret YOUR_CLIENT_SECRET
    ```
 
-   Opens a browser URL, waits for you to sign in and approve (scope is
-   `drive.file` — only files this app creates), then prints a refresh
-   token. Over SSH: tunnel the port (`--port` + `ssh -L PORT:localhost:PORT`)
-   or run `drive-auth` locally once and copy the token over.
+   Opens the consent page in your browser (or prints the URL to open by
+   hand), waits for you to approve (scope is `drive.file` — only files this
+   app creates), then saves `google_client_id`, `google_client_secret` and
+   `google_refresh_token` into `~/.config/encrypt_decrypt_tool/config.exs`
+   (created with mode 0600; other keys and comments are kept). Optionally
+   add `google_drive_folder_id: "..."` there for a destination folder.
 
-3. **Save the three values** it prints into `~/.config/encrypt_decrypt_tool/config.exs`:
+   Over SSH: tunnel the port (`--port PORT` + `ssh -L PORT:localhost:PORT`),
+   or run `drive-auth` locally once and copy the config file over.
 
-   ```elixir
-   %{
-     google_client_id: "...apps.googleusercontent.com",
-     google_client_secret: "...",
-     google_refresh_token: "...",
-     google_drive_folder_id: "optional-destination-folder-id"
-   }
-   ```
+3. **Re-authorizing is automatic.** If Google rejects the saved token
+   (`invalid_grant` — revoked, or expired), `push`/`pull` run the same
+   browser flow, save the new token, and carry on; `push` checks this
+   before packing, so you don't wait through zip+encrypt first. To redo it
+   by hand, `edt drive-auth` with no flags reuses the saved client ID/secret.
 
-   (Or the `EDT_GOOGLE_CLIENT_ID`/`EDT_GOOGLE_CLIENT_SECRET`/
-   `EDT_GOOGLE_REFRESH_TOKEN`/`EDT_GOOGLE_DRIVE_FOLDER_ID` env vars.) The
-   token doesn't expire until revoked or unused for 6 months.
+   While the consent screen is in **Testing** status, Google expires the
+   refresh token after 7 days. To stop that, go to
+   [Google Auth Platform → Audience](https://console.cloud.google.com/auth/audience)
+   and click **Publish app** (unverified is fine for personal use; you
+   click through an "unverified app" warning once), then run `drive-auth`
+   once more — tokens issued while in Testing keep their 7-day expiry.
+   A published app's token lasts until revoked or unused for 6 months.
+
+   Env vars (`EDT_GOOGLE_CLIENT_ID`/`EDT_GOOGLE_CLIENT_SECRET`/
+   `EDT_GOOGLE_REFRESH_TOKEN`/`EDT_GOOGLE_DRIVE_FOLDER_ID`) still override
+   the file, but then a re-auth can't take effect — `edt` tells you to
+   remove the stale variable.
 
    Verify: `edt push --dir /some/small/dir --password test123`, then check
    `drive.google.com` for the new file.
@@ -125,6 +135,11 @@ prompt.
 AES-256-GCM with a PBKDF2-HMAC-SHA256 key (600,000 iterations, OWASP's 2023
 floor). CPU-hard, not memory-hard — Argon2id would be the upgrade if that
 ever matters, at the cost of a NIF dependency.
+
+Files are sealed in 4 MiB chunks (`EDT2` format, see `crypto.ex`), streamed
+from and to disk, so there's no size limit and memory use stays flat. Older
+single-shot `EDT1` files still decrypt, but an older `edt` binary can't
+decrypt `EDT2`, so upgrade every machine you `pull` on.
 
 ## Config
 

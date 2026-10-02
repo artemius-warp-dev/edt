@@ -18,7 +18,8 @@ defmodule EncryptDecryptTool.Sync do
     drive_opts = [folder_id: opts[:folder], project_dir: dir, file_id: opts[:file_id], name: name]
 
     result =
-      with {:ok, ^zip_path} <- Archive.pack(dir, zip_path, Config.exclude_patterns(dir)),
+      with :ok <- GoogleDrive.ensure_authorized(project_dir: dir),
+           {:ok, ^zip_path} <- Archive.pack(dir, zip_path, Config.exclude_patterns(dir)),
            :ok <-
              Crypto.encrypt_file(zip_path, enc_path, opts[:password], Config.kdf_iterations(dir)) do
         upload(enc_path, dir, name, drive_opts, to, opts[:subject])

@@ -88,26 +88,15 @@ defmodule EncryptDecryptTool.CLI do
         strict: [client_id: :string, client_secret: :string, port: :integer]
       )
 
-    client_id = require!(opts[:client_id], "--client-id")
-    client_secret = require!(opts[:client_secret], "--client-secret")
+    # Re-auth only needs the command name: the client ID/secret saved by the
+    # first run are reused unless overridden.
+    saved = Config.google_drive_settings()
+    client_id = require!(opts[:client_id] || saved.client_id, "--client-id")
+    client_secret = require!(opts[:client_secret] || saved.client_secret, "--client-secret")
 
-    case GoogleDrive.authorize(client_id, client_secret, opts[:port]) do
-      {:ok, refresh_token} ->
-        ok("""
-        Authorized — this refresh token doesn't expire until you revoke it. Save it:
-
-          google_client_id: #{inspect(client_id)},
-          google_client_secret: #{inspect(client_secret)},
-          google_refresh_token: #{inspect(refresh_token)}
-
-        in a config file (see README), or export:
-          export EDT_GOOGLE_CLIENT_ID=#{client_id}
-          export EDT_GOOGLE_CLIENT_SECRET=#{client_secret}
-          export EDT_GOOGLE_REFRESH_TOKEN=#{refresh_token}\
-        """)
-
-      {:error, reason} ->
-        fail(reason)
+    case GoogleDrive.authorize_and_save(client_id, client_secret, port: opts[:port]) do
+      {:ok, msg} -> ok(msg)
+      {:error, reason} -> fail(reason)
     end
   end
 
@@ -189,7 +178,7 @@ defmodule EncryptDecryptTool.CLI do
       edt unpack   --zip FILE.zip [--out DIR]
       edt encrypt  FILE [--out FILE.enc] [--password PASS]
       edt decrypt  FILE.enc [--out FILE] [--password PASS]
-      edt drive-auth --client-id ID --client-secret SECRET [--port PORT]
+      edt drive-auth [--client-id ID --client-secret SECRET] [--port PORT]
       edt push  DIR [--folder FOLDER_ID] [--file-id ID] [--password PASS]
                 [--to EMAIL] [--subject S] [--keep]
       edt pull  DIR [--name NAME | --file-id ID] [--password PASS] [--keep]

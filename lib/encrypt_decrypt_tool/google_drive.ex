@@ -84,11 +84,41 @@ defmodule EncryptDecryptTool.GoogleDrive do
       Waiting for the browser redirect back to #{redirect_uri} ...
       """)
 
+      open_browser(auth_url)
+
       result = accept_redirect(socket, state)
       :gen_tcp.close(socket)
 
       with {:ok, code} <- result do
         exchange_code(client_id, client_secret, code, redirect_uri)
+      end
+    end
+  end
+
+  @doc """
+  Runs `authorize/3` and saves the client ID/secret and the new refresh
+  token into the user config file. Returns `{:ok, message}` describing
+  where it was saved (never the token itself), or `{:error, reason}`.
+  """
+  def authorize_and_save(client_id, client_secret, opts \\ []) do
+    with {:ok, refresh_token} <- authorize(client_id, client_secret, opts[:port]),
+         {:ok, path} <-
+           Config.put_user_settings(
+             google_client_id: client_id,
+             google_client_secret: client_secret,
+             google_refresh_token: refresh_token
+           ) do
+      effective = Config.google_drive_settings(opts[:project_dir])
+
+      if effective.refresh_token == refresh_token do
+        {:ok, "Authorized — saved the new Google refresh token to #{path}"}
+      else
+        # An env var or project .edt.exs outranks the user file, so the
+        # freshly saved token wouldn't actually be used.
+        {:error,
+         "saved the new Google refresh token to #{path}, but a different " <>
+           "google_refresh_token is set with higher precedence (EDT_GOOGLE_REFRESH_TOKEN env " <>
+           "var or a project .edt.exs) — remove it there so the saved one is used"}
       end
     end
   end
@@ -231,12 +261,69 @@ defmodule EncryptDecryptTool.GoogleDrive do
     end
   end
 
+  @doc """
+  Checks the saved Google credentials work by fetching an access token —
+  re-authorizing interactively if the refresh token has expired. `push`
+  calls this before packing so an auth problem surfaces up front, not after
+  minutes of zipping and encrypting.
+  """
+  def ensure_authorized(opts \\ []) do
+    with {:ok, _token} <- get_access_token(opts), do: :ok
+  end
+
   defp get_access_token(opts) do
     settings = Config.google_drive_settings(opts[:project_dir])
 
     with :ok <- validate(settings) do
-      refresh_access_token(settings.client_id, settings.client_secret, settings.refresh_token)
+      case refresh_access_token(
+             settings.client_id,
+             settings.client_secret,
+             settings.refresh_token
+           ) do
+        {:error, :invalid_grant} -> reauthorize(settings, opts)
+        result -> result
+      end
     end
+  end
+
+  # The refresh token was revoked or expired (7 days for a consent screen in
+  # Testing status). Walk the user through the browser flow again, save the
+  # new token, and carry on with the original command.
+  defp reauthorize(settings, opts) do
+    IO.puts(
+      :stderr,
+      "Google Drive authorization has expired or was revoked — re-authorizing. If this " <>
+        "happens every ~7 days, publish your OAuth consent screen (see README)."
+    )
+
+    with {:ok, msg} <-
+           authorize_and_save(settings.client_id, settings.client_secret,
+             project_dir: opts[:project_dir]
+           ) do
+      IO.puts(:stderr, msg)
+      settings = Config.google_drive_settings(opts[:project_dir])
+
+      case refresh_access_token(
+             settings.client_id,
+             settings.client_secret,
+             settings.refresh_token
+           ) do
+        {:error, :invalid_grant} -> {:error, "Google rejected the freshly issued refresh token"}
+        result -> result
+      end
+    end
+  end
+
+  # Best effort: the URL is printed anyway, so a headless box (no
+  # xdg-open/open, or no display over SSH) just falls back to copy-paste.
+  defp open_browser(url) do
+    opener = Enum.find(["xdg-open", "open"], &System.find_executable/1)
+
+    if opener do
+      Task.start(fn -> System.cmd(opener, [url], stderr_to_stdout: true) end)
+    end
+
+    :ok
   end
 
   defp fetch_file_content(token, file_id) do
@@ -477,6 +564,12 @@ defmodule EncryptDecryptTool.GoogleDrive do
       {:ok, %{body: %{"access_token" => token}}} ->
         {:ok, token}
 
+      # Google returns this when the refresh token is expired or revoked —
+      # most often because the OAuth consent screen is in "Testing" status,
+      # where refresh tokens expire after 7 days.
+      {:ok, %{status: 400, body: %{"error" => "invalid_grant"}}} ->
+        {:error, :invalid_grant}
+
       {:ok, %{status: status, body: body}} ->
         {:error, "could not refresh Google access token (#{status}): #{inspect(body)}"}
 
@@ -500,9 +593,8 @@ defmodule EncryptDecryptTool.GoogleDrive do
     else
       {:error,
        "missing Google Drive config: #{Enum.join(missing, ", ")}. Run `edt drive-auth " <>
-         "--client-id ID --client-secret SECRET` once (see README), then set " <>
-         "EDT_GOOGLE_CLIENT_ID/EDT_GOOGLE_CLIENT_SECRET/EDT_GOOGLE_REFRESH_TOKEN or add " <>
-         "google_client_id/google_client_secret/google_refresh_token to a config file."}
+         "--client-id ID --client-secret SECRET` once (see README) — it saves everything " <>
+         "to the user config file."}
     end
   end
 end
