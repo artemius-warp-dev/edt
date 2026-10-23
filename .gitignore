@@ -40,3 +40,6 @@ encrypt_decrypt_tool-*.tar
 # not a secret, but it's local machine state, not something to check in.
 .edt-drive.exs
 
+
+# Local Claude Code skill, not part of the project.
+/.claude/

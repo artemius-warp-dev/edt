@@ -1,5 +1,7 @@
 # encrypt-decrypt-tool (`edt`)
 
+[![CI](https://github.com/artemius-warp-dev/edt/actions/workflows/ci.yml/badge.svg)](https://github.com/artemius-warp-dev/edt/actions/workflows/ci.yml)
+
 A console tool for a git-like workflow without a git host: `push` encrypts a
 folder and uploads it to your own Google Drive; `pull` downloads, decrypts,
 and unpacks it back. Just your Drive account and a password only you know.
