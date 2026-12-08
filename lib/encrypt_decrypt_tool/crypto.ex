@@ -42,66 +42,28 @@ defmodule EncryptDecryptTool.Crypto do
 
   @doc "Encrypts the file at `in_path`, writing the result to `out_path`."
   def encrypt_file(in_path, out_path, password, iterations) do
-    salt = :crypto.strong_rand_bytes(@salt_len)
-    prefix = :crypto.strong_rand_bytes(@prefix_len)
-    key = derive_key(password, salt, iterations)
-    header = @magic <> salt <> prefix <> <<@chunk_size::32>>
-
     with_files(in_path, out_path, fn input, output ->
-      :ok = :file.write(output, header)
-      encrypt_chunks(input, output, key, prefix, header, 0, read!(input, @chunk_size))
+      encrypt_loop(input, output, encryptor(password, iterations))
     end)
+  end
+
+  defp encrypt_loop(input, output, enc) do
+    case read!(input, @chunk_size) do
+      :eof ->
+        :file.write(output, encrypt_final(enc))
+
+      data ->
+        {sealed, enc} = encrypt_update(enc, data)
+        :ok = :file.write(output, sealed)
+        encrypt_loop(input, output, enc)
+    end
   end
 
   @doc "Decrypts the file at `in_path` (produced by `encrypt_file/4`), writing plaintext to `out_path`."
   def decrypt_file(in_path, out_path, password, iterations) do
-    with {:ok, magic} <- read_magic(in_path) do
-      case magic do
-        @magic -> decrypt_stream(in_path, out_path, password, iterations)
-        @legacy_magic -> decrypt_legacy(in_path, out_path, password, iterations)
-        _ -> {:error, bad_header()}
-      end
-    end
-  end
-
-  defp encrypt_chunks(input, output, key, prefix, aad, index, chunk) do
-    next = read!(input, @chunk_size)
-    final? = next == :eof
-    plaintext = if chunk == :eof, do: <<>>, else: chunk
-
-    {ciphertext, tag} =
-      :crypto.crypto_one_time_aead(
-        :aes_256_gcm,
-        key,
-        nonce(prefix, index, final?),
-        plaintext,
-        aad,
-        true
-      )
-
-    :ok = :file.write(output, [ciphertext, tag])
-
-    if final?, do: :ok, else: encrypt_chunks(input, output, key, prefix, aad, index + 1, next)
-  end
-
-  defp decrypt_stream(in_path, out_path, password, iterations) do
     result =
       with_files(in_path, out_path, fn input, output ->
-        with {:ok, header, salt, prefix, chunk_size} <- read_header(input) do
-          key = derive_key(password, salt, iterations)
-          sealed_size = chunk_size + @tag_len
-
-          decrypt_chunks(
-            input,
-            output,
-            key,
-            prefix,
-            header,
-            sealed_size,
-            0,
-            read!(input, sealed_size)
-          )
-        end
+        decrypt_loop(input, output, decryptor(password, iterations))
       end)
 
     # Never leave partially-decrypted (unauthenticated) plaintext behind.
@@ -109,44 +71,190 @@ defmodule EncryptDecryptTool.Crypto do
     result
   end
 
-  defp decrypt_chunks(input, output, key, prefix, aad, sealed_size, index, sealed) do
-    next = read!(input, sealed_size)
-    final? = next == :eof
+  defp decrypt_loop(input, output, dec) do
+    case read!(input, @chunk_size) do
+      :eof ->
+        with {:ok, plaintext} <- decrypt_final(dec), do: :file.write(output, plaintext)
 
-    with {:ok, ciphertext, tag} <- split_tag(sealed),
-         plaintext when is_binary(plaintext) <-
-           :crypto.crypto_one_time_aead(
-             :aes_256_gcm,
-             key,
-             nonce(prefix, index, final?),
-             ciphertext,
-             aad,
-             tag,
-             false
-           ) do
-      :ok = :file.write(output, plaintext)
-
-      if final?,
-        do: :ok,
-        else: decrypt_chunks(input, output, key, prefix, aad, sealed_size, index + 1, next)
-    else
-      _ -> {:error, @decrypt_error}
+      data ->
+        with {:ok, plaintext, dec} <- decrypt_update(dec, data) do
+          :ok = :file.write(output, plaintext)
+          decrypt_loop(input, output, dec)
+        end
     end
   end
 
-  defp read_header(input) do
-    case read!(input, @header_len) do
-      <<@magic, salt::binary-size(@salt_len), prefix::binary-size(@prefix_len), chunk_size::32>> =
-          header
-      when chunk_size > 0 and chunk_size <= @max_chunk_size ->
-        {:ok, header, salt, prefix, chunk_size}
+  @doc """
+  Lazily encrypts an enumerable of iodata into an `EDT2` stream, emitting
+  each sealed chunk as soon as its plaintext is in — memory stays at about
+  one chunk. A fresh salt and nonce prefix are drawn every time the stream
+  is enumerated, so re-running it never reuses a nonce.
+  """
+  def encrypt_stream(enumerable, password, iterations) do
+    Stream.transform(
+      enumerable,
+      fn -> encryptor(password, iterations) end,
+      fn data, enc ->
+        {sealed, enc} = encrypt_update(enc, data)
+        {[sealed], enc}
+      end,
+      fn enc -> {[encrypt_final(enc)], enc} end,
+      fn _enc -> :ok end
+    )
+  end
+
+  defp encryptor(password, iterations) do
+    salt = :crypto.strong_rand_bytes(@salt_len)
+    prefix = :crypto.strong_rand_bytes(@prefix_len)
+    header = @magic <> salt <> prefix <> <<@chunk_size::32>>
+
+    %{
+      key: derive_key(password, salt, iterations),
+      prefix: prefix,
+      aad: header,
+      index: 0,
+      buf: <<>>,
+      pending: [header]
+    }
+  end
+
+  # Seals full chunks only while more plaintext is buffered behind them:
+  # the last chunk must carry the `final?` flag, and until the input ends
+  # there's no telling which one that is.
+  defp encrypt_update(enc, data) do
+    seal_full_chunks(%{enc | buf: enc.buf <> IO.iodata_to_binary(data)}, [])
+  end
+
+  defp seal_full_chunks(%{buf: buf} = enc, acc) when byte_size(buf) > @chunk_size do
+    <<chunk::binary-size(@chunk_size), rest::binary>> = buf
+    sealed = seal(enc, chunk, false)
+    seal_full_chunks(%{enc | buf: rest, index: enc.index + 1}, [acc, sealed])
+  end
+
+  defp seal_full_chunks(enc, acc), do: {[enc.pending, acc], %{enc | pending: []}}
+
+  defp encrypt_final(enc), do: [enc.pending, seal(enc, enc.buf, true)]
+
+  defp seal(enc, plaintext, final?) do
+    {ciphertext, tag} =
+      :crypto.crypto_one_time_aead(
+        :aes_256_gcm,
+        enc.key,
+        nonce(enc.prefix, enc.index, final?),
+        plaintext,
+        enc.aad,
+        true
+      )
+
+    [ciphertext, tag]
+  end
+
+  @doc """
+  A fresh push-style decryptor: feed it ciphertext in any-sized pieces with
+  `decrypt_update/2`, then call `decrypt_final/1`. Every chunk it releases
+  is authenticated, but only `decrypt_final/1` succeeding proves nothing
+  was cut off the end. Legacy `EDT1` input is buffered whole and decrypted
+  at the end (those files are < 2 GiB by construction).
+  """
+  def decryptor(password, iterations) do
+    %{password: password, iterations: iterations, stage: :header, buf: <<>>}
+  end
+
+  @doc "Returns `{:ok, plaintext_iodata, decryptor}` or `{:error, reason}`."
+  def decrypt_update(dec, data), do: open_buffered(%{dec | buf: dec.buf <> data}, [])
+
+  defp open_buffered(%{stage: :header, buf: buf} = dec, acc) do
+    case buf do
+      <<@magic, _::binary>> when byte_size(buf) >= @header_len ->
+        with {:ok, header, salt, prefix, chunk_size} <- parse_header(buf) do
+          dec = %{
+            stage: :chunks,
+            key: derive_key(dec.password, salt, dec.iterations),
+            prefix: prefix,
+            aad: header,
+            sealed_size: chunk_size + @tag_len,
+            index: 0,
+            buf: binary_part(buf, @header_len, byte_size(buf) - @header_len)
+          }
+
+          open_buffered(dec, acc)
+        end
+
+      <<@magic, _::binary>> ->
+        {:ok, acc, dec}
+
+      <<@legacy_magic, _::binary>> ->
+        {:ok, acc, %{dec | stage: :legacy}}
+
+      _ when byte_size(buf) < 4 ->
+        {:ok, acc, dec}
 
       _ ->
         {:error, bad_header()}
     end
   end
 
-  defp split_tag(sealed) when is_binary(sealed) and byte_size(sealed) >= @tag_len do
+  # Like sealing, a full chunk is only opened once more data follows it —
+  # otherwise it might be the final one.
+  defp open_buffered(%{stage: :chunks, buf: buf, sealed_size: size} = dec, acc)
+       when byte_size(buf) > size do
+    <<sealed::binary-size(size), rest::binary>> = buf
+
+    with {:ok, plaintext} <- open(dec, sealed, false) do
+      open_buffered(%{dec | buf: rest, index: dec.index + 1}, [acc, plaintext])
+    end
+  end
+
+  defp open_buffered(dec, acc), do: {:ok, acc, dec}
+
+  @doc "Returns `{:ok, plaintext_iodata}` or `{:error, reason}` — e.g. on truncated input."
+  def decrypt_final(%{stage: :chunks} = dec), do: open(dec, dec.buf, true)
+
+  def decrypt_final(%{stage: :legacy} = dec) do
+    with {:ok, magic, salt, iv, tag, ciphertext} <- parse_legacy(dec.buf) do
+      key = derive_key(dec.password, salt, dec.iterations)
+      aad = magic <> salt <> iv
+
+      case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, aad, tag, false) do
+        :error -> {:error, @decrypt_error}
+        plaintext -> {:ok, plaintext}
+      end
+    end
+  end
+
+  def decrypt_final(%{stage: :header}), do: {:error, bad_header()}
+
+  defp open(dec, sealed, final?) do
+    with {:ok, ciphertext, tag} <- split_tag(sealed),
+         plaintext when is_binary(plaintext) <-
+           :crypto.crypto_one_time_aead(
+             :aes_256_gcm,
+             dec.key,
+             nonce(dec.prefix, dec.index, final?),
+             ciphertext,
+             dec.aad,
+             tag,
+             false
+           ) do
+      {:ok, plaintext}
+    else
+      _ -> {:error, @decrypt_error}
+    end
+  end
+
+  defp parse_header(buf) do
+    case buf do
+      <<@magic, salt::binary-size(@salt_len), prefix::binary-size(@prefix_len), chunk_size::32,
+        _::binary>>
+      when chunk_size > 0 and chunk_size <= @max_chunk_size ->
+        {:ok, binary_part(buf, 0, @header_len), salt, prefix, chunk_size}
+
+      _ ->
+        {:error, bad_header()}
+    end
+  end
+
+  defp split_tag(sealed) when byte_size(sealed) >= @tag_len do
     ct_len = byte_size(sealed) - @tag_len
     <<ciphertext::binary-size(ct_len), tag::binary-size(@tag_len)>> = sealed
     {:ok, ciphertext, tag}
@@ -155,25 +263,6 @@ defmodule EncryptDecryptTool.Crypto do
   defp split_tag(_), do: :error
 
   defp nonce(prefix, index, final?), do: prefix <> <<index::32, if(final?, do: 1, else: 0)>>
-
-  # Pre-EDT2 files were sealed in one shot, so they're necessarily < 2 GiB
-  # and fine to read whole.
-  defp decrypt_legacy(in_path, out_path, password, iterations) do
-    with {:ok, raw} <- File.read(in_path),
-         {:ok, magic, salt, iv, tag, ciphertext} <- parse_legacy(raw) do
-      key = derive_key(password, salt, iterations)
-      aad = magic <> salt <> iv
-
-      case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, aad, tag, false) do
-        :error ->
-          {:error, @decrypt_error}
-
-        plaintext ->
-          File.write!(out_path, plaintext)
-          :ok
-      end
-    end
-  end
 
   defp parse_legacy(
          <<magic::binary-size(4), salt::binary-size(@salt_len), iv::binary-size(@iv_len),
@@ -184,14 +273,6 @@ defmodule EncryptDecryptTool.Crypto do
   end
 
   defp parse_legacy(_), do: {:error, bad_header()}
-
-  defp read_magic(path) do
-    case File.open(path, [:read, :binary, :raw], &:file.read(&1, 4)) do
-      {:ok, {:ok, magic}} -> {:ok, magic}
-      {:ok, _eof_or_error} -> {:error, bad_header()}
-      {:error, reason} -> {:error, "cannot read #{path}: #{:file.format_error(reason)}"}
-    end
-  end
 
   defp with_files(in_path, out_path, fun) do
     with {:ok, input} <- open(in_path, [:read, :read_ahead]) do

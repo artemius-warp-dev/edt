@@ -66,6 +66,10 @@ defmodule Mix.Tasks.Edt.Standalone do
       MARKER_LINE=$(grep -a -n '^__EDT_PAYLOAD_BELOW__$' "$0" | head -n 1 | cut -d: -f1)
       tail -n +"$((MARKER_LINE + 1))" "$0" | tar -xz -C "$CACHE_DIR"
     fi
+    # The cached copy may be wiped; `edt schedule` should point services at
+    # this file, not at the cache.
+    EDT_SELF="${EDT_SELF:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")}"
+    export EDT_SELF
     exec "$CACHE_DIR/edt/bin/edt" "$@"
     __EDT_PAYLOAD_BELOW__
     """

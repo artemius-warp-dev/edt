@@ -69,6 +69,9 @@ defmodule EncryptDecryptTool.MixProject do
     #!/bin/sh
     set -e
     SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+    # For `edt schedule`; the standalone stub sets it first to point at itself.
+    EDT_SELF="${EDT_SELF:-$SELF_DIR/#{name}}"
+    export EDT_SELF
     exec "$SELF_DIR/#{name}.runner" eval "Application.ensure_all_started(:encrypt_decrypt_tool); EncryptDecryptTool.CLI.main(System.argv())" "$@"
     """)
 

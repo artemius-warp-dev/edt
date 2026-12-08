@@ -8,15 +8,20 @@ defmodule EncryptDecryptTool.GoogleDrive do
   webserver dependency needed for one request. The resulting refresh token
   is long-lived; each call exchanges it for a short-lived access token.
 
-  File upload/update is a hand-built multipart request rather than the
+  File upload/update is a hand-built resumable upload rather than the
   generated `GoogleApi.Drive` client's own call, which is broken on Tesla
   >= 1.18.2 (`google_gax`, unmaintained since 2021, passes an atom where
   Tesla now requires a string for `Content-Disposition`). Sharing
   (`Permissions.drive_permissions_create/3`) sends plain JSON, so it isn't
   affected and still uses the generated client.
+
+  Both directions stream: uploads are sent in `@upload_chunk`-sized pieces
+  of a lazily-produced enumerable (total size need not be known up front),
+  and downloads hand each received piece to a callback — neither ever holds
+  or writes the whole file locally.
   """
 
-  alias EncryptDecryptTool.Config
+  alias EncryptDecryptTool.{Config, DirState}
   alias GoogleApi.Drive.V3.Api.Permissions
   alias GoogleApi.Drive.V3.Connection
   alias GoogleApi.Drive.V3.Model.Permission
@@ -27,10 +32,6 @@ defmodule EncryptDecryptTool.GoogleDrive do
   # Least-privilege scope: only files this app itself creates, not the
   # user's whole Drive.
   @scope "https://www.googleapis.com/auth/drive.file"
-  # Auto-managed, per-directory — not meant to be hand-edited like .edt.exs.
-  # Records which Drive file a directory's `push` upserts into, and what
-  # `pull` falls back to without --file-id.
-  @state_filename ".edt-drive.exs"
   # Req's own default receive_timeout (15s) is fine for small JSON calls
   # (auth) but nowhere near enough for the actual file transfer once it's
   # more than a few MB — a slow/loaded connection legitimately needs
@@ -38,31 +39,18 @@ defmodule EncryptDecryptTool.GoogleDrive do
   # a bare %Req.TransportError{reason: :timeout} on anything but a tiny
   # file. 10 minutes is generous without being effectively unbounded.
   @transfer_opts [receive_timeout: :timer.minutes(10), connect_options: [timeout: 30_000]]
+  # Resumable uploads must send chunks in multiples of 256 KiB (except the
+  # last); 8 MiB keeps request count low without holding much in memory.
+  @upload_chunk 32 * 256 * 1024
+  @upload_attempts 5
+  @progress_step 1024 * 1024
 
-  @doc "The Drive file ID last written to `dir`'s `#{@state_filename}`, or `nil`."
-  def remembered_file_id(nil), do: nil
-
-  def remembered_file_id(dir) do
-    path = Path.join(dir, @state_filename)
-
-    if File.exists?(path) do
-      case Code.eval_file(path) do
-        {%{file_id: id}, _bindings} -> id
-        _ -> nil
-      end
-    end
-  rescue
-    _ -> nil
-  end
+  @doc "The Drive file ID a `push` of `dir` last wrote to, or `nil`."
+  def remembered_file_id(dir), do: DirState.get(dir, :file_id)
 
   defp target_file_id(opts), do: opts[:file_id] || remembered_file_id(opts[:project_dir])
 
-  defp remember_file_id(nil, _file_id), do: :ok
-
-  defp remember_file_id(dir, file_id) do
-    path = Path.join(dir, @state_filename)
-    File.write(path, "%{file_id: #{inspect(file_id)}}\n")
-  end
+  defp remember_file_id(dir, file_id), do: DirState.put(dir, file_id: file_id)
 
   @doc """
   One-time OAuth2 "Desktop app" loopback setup: opens `127.0.0.1:port` (0 =
@@ -124,19 +112,20 @@ defmodule EncryptDecryptTool.GoogleDrive do
   end
 
   @doc """
-  Uploads `path` into `opts[:folder_id]` (or Drive's root). With
+  Uploads `source` — a file path, or an enumerable of iodata consumed
+  lazily — into `opts[:folder_id]` (or Drive's root) as `opts[:name]`. With
   `opts[:project_dir]`, this upserts: the first call creates a file and
-  remembers its ID in `#{@state_filename}`; later calls for the same
+  remembers its ID in `#{DirState.filename()}`; later calls for the same
   directory update that file in place instead of creating a new one. Pass
   `opts[:file_id]` to target a specific existing file instead.
 
-  Loads the whole file into memory for one multipart request — no
-  chunked/resumable upload for multi-GB archives.
+  `opts[:on_progress]`, if given, is called with the number of bytes Drive
+  has acknowledged so far, after each chunk.
   """
-  def upload_file(path, opts \\ []) do
-    with {:ok, token, folder_id} <- prepare(path, opts),
+  def upload_file(source, opts \\ []) do
+    with {:ok, token, folder_id, content} <- prepare(source, opts),
          {:ok, %{"id" => id}, _created_or_updated} <-
-           upsert_file(token, path, folder_id, opts, fields: "id") do
+           upsert_file(token, content, folder_id, opts, fields: "id") do
       {:ok, id}
     end
   end
@@ -146,10 +135,10 @@ defmodule EncryptDecryptTool.GoogleDrive do
   on first creation, not on every update. Returns `{:ok, %{file_id:, link:}}`.
   Sharing openly is safe because the file itself stays opaque ciphertext.
   """
-  def upload_and_share(path, opts \\ []) do
-    with {:ok, token, folder_id} <- prepare(path, opts),
+  def upload_and_share(source, opts \\ []) do
+    with {:ok, token, folder_id, content} <- prepare(source, opts),
          {:ok, %{"id" => file_id, "webViewLink" => link}, created_or_updated} <-
-           upsert_file(token, path, folder_id, opts, fields: "id,webViewLink") do
+           upsert_file(token, content, folder_id, opts, fields: "id,webViewLink") do
       case created_or_updated do
         # A fresh file needs sharing; an update to one already shared doesn't
         # (also avoids piling up duplicate "anyone" permissions on every push).
@@ -168,28 +157,36 @@ defmodule EncryptDecryptTool.GoogleDrive do
   # `opts` has no target ID yet, otherwise updates that ID in place — unless
   # the remembered ID no longer exists on Drive (deleted, e.g. emptied from
   # trash), in which case it falls back to creating a fresh one rather than
-  # failing outright, and remembers the new ID from then on.
-  defp upsert_file(token, path, folder_id, opts, extra_params) do
-    create_params = Keyword.put(extra_params, :name, opts[:name])
+  # failing outright, and remembers the new ID from then on. The 404 shows
+  # up when opening the upload session, before `content` is consumed, so the
+  # fallback can still send it.
+  defp upsert_file(token, content, folder_id, opts, extra_params) do
+    fields = Keyword.get(extra_params, :fields, "id")
+    name = opts[:name]
 
-    case target_file_id(opts) do
-      nil ->
-        with {:ok, resp} <- create_file(token, path, folder_id, create_params) do
+    created =
+      fn ->
+        with {:ok, session} <- create_session(token, name, folder_id, fields),
+             {:ok, resp} <- send_content(token, session, content, opts[:on_progress]) do
           remember_file_id(opts[:project_dir], resp["id"])
           {:ok, resp, :created}
         end
+      end
+
+    case target_file_id(opts) do
+      nil ->
+        created.()
 
       id ->
-        case update_file(token, id, path, create_params) do
-          {:ok, resp} ->
-            remember_file_id(opts[:project_dir], resp["id"])
-            {:ok, resp, :updated}
+        case update_session(token, id, name, fields) do
+          {:ok, session} ->
+            with {:ok, resp} <- send_content(token, session, content, opts[:on_progress]) do
+              remember_file_id(opts[:project_dir], resp["id"])
+              {:ok, resp, :updated}
+            end
 
           {:error, {:not_found, _reason}} ->
-            with {:ok, resp} <- create_file(token, path, folder_id, create_params) do
-              remember_file_id(opts[:project_dir], resp["id"])
-              {:ok, resp, :created}
-            end
+            created.()
 
           {:error, reason} ->
             {:error, reason}
@@ -197,25 +194,109 @@ defmodule EncryptDecryptTool.GoogleDrive do
     end
   end
 
-  @doc "Downloads Drive file `file_id` to `opts[:out]`, loading it fully into memory first."
-  def download_file(file_id, opts \\ []) do
-    out_path = opts[:out]
+  @doc """
+  Streams Drive file `file_id`'s content through `fun`, without buffering
+  it: `fun.(chunk, acc)` is called for each received piece and returns
+  `{:ok, acc}` to continue or `{:error, reason}` to stop. Returns
+  `{:ok, acc}`, or `{:error, reason, last_acc}` so the caller can clean up
+  whatever state it had built when the transfer or `fun` fails.
 
-    with {:ok, token} <- get_access_token(opts),
-         {:ok, data} <- fetch_file_content(token, file_id),
-         :ok <- File.write(out_path, data) do
-      {:ok, out_path}
+  `opts[:on_progress]`, if given, is called with the bytes received so far,
+  roughly every MiB.
+  """
+  def download_stream(file_id, acc, fun, opts \\ []) do
+    with {:ok, token} <- get_access_token(opts) do
+      # Req runs `into:` in this process, so the latest acc is kept in the
+      # process dictionary — that way it survives a transport error, which
+      # comes back without the response it would otherwise live in.
+      key = {__MODULE__, :download, make_ref()}
+      Process.put(key, {:ok, acc})
+
+      try do
+        file_id |> request_download(token, key, fun, opts[:on_progress]) |> download_result(key)
+      after
+        Process.delete(key)
+      end
+    else
+      {:error, reason} -> {:error, reason, acc}
     end
   end
 
+  defp request_download(file_id, token, key, fun, on_progress) do
+    url = "https://www.googleapis.com/drive/v3/files/#{file_id}?alt=media"
+
+    into = fn {:data, data}, {req, resp} ->
+      if resp.status in 200..299 do
+        {:ok, acc} = Process.get(key)
+        received = Req.Response.get_private(resp, :received, 0) + byte_size(data)
+        report_progress(on_progress, received - byte_size(data), received)
+
+        case fun.(data, acc) do
+          {:ok, acc} ->
+            Process.put(key, {:ok, acc})
+            {:cont, {req, Req.Response.put_private(resp, :received, received)}}
+
+          {:error, reason} ->
+            Process.put(key, {:error, reason, acc})
+            {:halt, {req, resp}}
+        end
+      else
+        {:cont, {req, %{resp | body: resp.body <> data}}}
+      end
+    end
+
+    # No transparent retries or decompression: a retry would replay bytes
+    # `fun` already consumed, and the stream must reach `fun` as stored.
+    Req.get(
+      url,
+      [
+        headers: [{"authorization", "Bearer #{token}"}],
+        into: into,
+        retry: false,
+        compressed: false
+      ] ++ @transfer_opts
+    )
+  end
+
+  defp download_result(response, key) do
+    state = Process.get(key)
+    acc = elem(state, tuple_size(state) - 1)
+
+    case {response, state} do
+      {{:ok, %{status: status}}, {:ok, acc}} when status in 200..299 ->
+        {:ok, acc}
+
+      {{:ok, %{status: status}}, {:error, reason, acc}} when status in 200..299 ->
+        {:error, reason, acc}
+
+      {{:ok, %{status: status, body: body}}, _state} ->
+        {:error, "Google Drive download failed (#{status}): #{inspect(body)}", acc}
+
+      {{:error, reason}, _state} ->
+        {:error, "Google Drive download failed: #{inspect(reason)}", acc}
+    end
+  end
+
+  defp report_progress(on_progress, before, now) do
+    if div(before, @progress_step) != div(now, @progress_step), do: notify(on_progress, now)
+    :ok
+  end
+
+  defp notify(nil, _bytes), do: :ok
+  defp notify(on_progress, bytes), do: on_progress.(bytes)
+
   @doc """
-  Finds a Drive file by its exact (case-sensitive) name, among files this
-  app can see. Errors on no match or more than one — Drive allows
+  Finds a Drive file by its exact (case-sensitive) name — or any of a list
+  of names — among files this app can see. Errors on no match or more than one — Drive allows
   duplicate names, so a match isn't guaranteed unique.
   """
-  def find_file_by_name(name, opts \\ []) do
+  def find_file_by_name(names, opts \\ []) do
+    names = List.wrap(names)
+    name = Enum.map_join(names, " or ", &inspect/1)
+
     with {:ok, token} <- get_access_token(opts) do
-      query = "name = '#{escape_query(name)}' and trashed = false"
+      by_name = Enum.map_join(names, " or ", &"name = '#{escape_query(&1)}'")
+      query = "(#{by_name}) and trashed = false"
 
       url =
         "https://www.googleapis.com/drive/v3/files?" <>
@@ -224,9 +305,9 @@ defmodule EncryptDecryptTool.GoogleDrive do
       case Req.get(url, [headers: [{"authorization", "Bearer #{token}"}]] ++ @transfer_opts) do
         {:ok, %{status: status, body: %{"files" => []}}} when status in 200..299 ->
           {:error,
-           "no Google Drive file named #{inspect(name)} found among files this app can " <>
+           "no Google Drive file named #{name} found among files this app can " <>
              "see — check the name (it's whatever `push` printed/named it, usually " <>
-             "<project-dir-name>.zip.enc), or use --file-id instead"}
+             "<project-dir-name>.tar.gz.enc), or use --file-id instead"}
 
         {:ok, %{status: status, body: %{"files" => [%{"id" => id}]}}} when status in 200..299 ->
           {:ok, id}
@@ -235,7 +316,7 @@ defmodule EncryptDecryptTool.GoogleDrive do
           ids = files |> Enum.map(& &1["id"]) |> Enum.join(", ")
 
           {:error,
-           "#{length(files)} Google Drive files named #{inspect(name)} found — ambiguous, " <>
+           "#{length(files)} Google Drive files named #{name} found — ambiguous, " <>
              "use --file-id to pick one: #{ids}"}
 
         {:ok, %{status: status, body: body}} ->
@@ -253,13 +334,19 @@ defmodule EncryptDecryptTool.GoogleDrive do
     |> String.replace("'", "\\'")
   end
 
-  defp prepare(path, opts) do
-    with :ok <- ensure_file_exists(path),
+  defp prepare(source, opts) do
+    with {:ok, content} <- content(source),
          {:ok, token} <- get_access_token(opts) do
       folder_id = opts[:folder_id] || Config.google_drive_settings(opts[:project_dir]).folder_id
-      {:ok, token, folder_id}
+      {:ok, token, folder_id, content}
     end
   end
+
+  defp content(path) when is_binary(path) do
+    with :ok <- ensure_file_exists(path), do: {:ok, File.stream!(path, @upload_chunk)}
+  end
+
+  defp content(enumerable), do: {:ok, enumerable}
 
   @doc """
   Checks the saved Google credentials work by fetching an access token —
@@ -280,16 +367,22 @@ defmodule EncryptDecryptTool.GoogleDrive do
              settings.client_secret,
              settings.refresh_token
            ) do
-        {:error, :invalid_grant} -> reauthorize(settings, opts)
+        {:error, :invalid_grant} -> reauthorize(settings, opts, Config.interactive?())
         result -> result
       end
     end
   end
 
+  defp reauthorize(_settings, _opts, false = _interactive?) do
+    {:error,
+     "Google Drive authorization has expired or was revoked — run `edt drive-auth` " <>
+       "interactively to renew it (a background run can't open a browser)"}
+  end
+
   # The refresh token was revoked or expired (7 days for a consent screen in
   # Testing status). Walk the user through the browser flow again, save the
   # new token, and carry on with the original command.
-  defp reauthorize(settings, opts) do
+  defp reauthorize(settings, opts, true = _interactive?) do
     IO.puts(
       :stderr,
       "Google Drive authorization has expired or was revoked — re-authorizing. If this " <>
@@ -326,45 +419,11 @@ defmodule EncryptDecryptTool.GoogleDrive do
     :ok
   end
 
-  defp fetch_file_content(token, file_id) do
-    url = "https://www.googleapis.com/drive/v3/files/#{file_id}?alt=media"
-
-    case Req.get(url, [headers: [{"authorization", "Bearer #{token}"}]] ++ @transfer_opts) do
-      {:ok, %{status: status, body: body}} when status in 200..299 ->
-        {:ok, body}
-
-      {:ok, %{status: status, body: body}} ->
-        {:error, "Google Drive download failed (#{status}): #{inspect(body)}"}
-
-      {:error, reason} ->
-        {:error, "Google Drive download failed: #{inspect(reason)}"}
-    end
-  end
-
-  defp create_file(token, path, folder_id, optional_params) do
-    fields = Keyword.get(optional_params, :fields, "id")
-    name = optional_params[:name] || Path.basename(path)
-    boundary = "edt-#{System.unique_integer([:positive])}"
-    metadata_json = Jason.encode!(metadata_map(name, folder_id))
-    body = multipart_related_body(metadata_json, File.read!(path), boundary)
-
-    url = @upload_url <> "?uploadType=multipart&fields=" <> URI.encode_www_form(fields)
-
-    headers = [
-      {"authorization", "Bearer #{token}"},
-      {"content-type", "multipart/related; boundary=#{boundary}"}
-    ]
-
-    case Req.post(url, [headers: headers, body: body] ++ @transfer_opts) do
-      {:ok, %{status: status, body: %{"id" => _} = resp}} when status in 200..299 ->
-        {:ok, resp}
-
-      {:ok, %{status: status, body: resp_body}} ->
-        {:error, "Google Drive upload failed (#{status}): #{inspect(resp_body)}"}
-
-      {:error, reason} ->
-        {:error, "Google Drive upload failed: #{inspect(reason)}"}
-    end
+  # Opens a resumable upload session for a new file; the returned session
+  # URI is where the content then goes, chunk by chunk.
+  defp create_session(token, name, folder_id, fields) do
+    url = @upload_url <> "?uploadType=resumable&fields=" <> URI.encode_www_form(fields)
+    start_session(:post, url, token, metadata_map(name, folder_id), "upload")
   end
 
   # Sends metadata (just the name — not `parents`, since moving an existing
@@ -372,34 +431,160 @@ defmodule EncryptDecryptTool.GoogleDrive do
   # not the request body) alongside the content on every update, not just
   # content-only, so a rename (e.g. a fixed-up `name:` after the fact)
   # takes effect on the next push instead of being stuck forever.
-  defp update_file(token, file_id, path, optional_params) do
-    fields = Keyword.get(optional_params, :fields, "id")
-    name = optional_params[:name] || Path.basename(path)
-    boundary = "edt-#{System.unique_integer([:positive])}"
-    metadata_json = Jason.encode!(%{name: name})
-    body = multipart_related_body(metadata_json, File.read!(path), boundary)
-
+  defp update_session(token, file_id, name, fields) do
     url =
       @upload_url <>
-        "/#{file_id}?uploadType=multipart&fields=" <> URI.encode_www_form(fields)
+        "/#{file_id}?uploadType=resumable&fields=" <> URI.encode_www_form(fields)
 
+    start_session(:patch, url, token, %{name: name}, "update")
+  end
+
+  defp start_session(method, url, token, metadata, action) do
     headers = [
       {"authorization", "Bearer #{token}"},
-      {"content-type", "multipart/related; boundary=#{boundary}"}
+      {"x-upload-content-type", "application/octet-stream"}
     ]
 
-    case Req.patch(url, [headers: headers, body: body] ++ @transfer_opts) do
-      {:ok, %{status: status, body: %{"id" => _} = resp}} when status in 200..299 ->
-        {:ok, resp}
+    case Req.request(
+           [method: method, url: url, headers: headers, json: metadata] ++ @transfer_opts
+         ) do
+      {:ok, %{status: status} = resp} when status in 200..299 ->
+        case Req.Response.get_header(resp, "location") do
+          [session | _] -> {:ok, session}
+          [] -> {:error, "Google Drive #{action} failed: no upload session URI returned"}
+        end
 
-      {:ok, %{status: 404, body: resp_body}} ->
-        {:error, {:not_found, "Google Drive update failed (404): #{inspect(resp_body)}"}}
+      {:ok, %{status: 404, body: body}} ->
+        {:error, {:not_found, "Google Drive #{action} failed (404): #{inspect(body)}"}}
 
-      {:ok, %{status: status, body: resp_body}} ->
-        {:error, "Google Drive update failed (#{status}): #{inspect(resp_body)}"}
+      {:ok, %{status: status, body: body}} ->
+        {:error, "Google Drive #{action} failed (#{status}): #{inspect(body)}"}
 
       {:error, reason} ->
-        {:error, "Google Drive update failed: #{inspect(reason)}"}
+        {:error, "Google Drive #{action} failed: #{inspect(reason)}"}
+    end
+  end
+
+  # Re-chunks `content` into @upload_chunk pieces. A piece is only sent
+  # once more data is known to follow it, so the last one can carry the
+  # total size Drive needs to finalize the file.
+  defp send_content(token, session, content, on_progress) do
+    upload = %{token: token, session: session, on_progress: on_progress}
+
+    result =
+      Enum.reduce_while(content, {:ok, 0, <<>>}, fn data, {:ok, offset, buf} ->
+        case send_full_chunks(upload, offset, buf <> IO.iodata_to_binary(data)) do
+          {:ok, offset, buf} -> {:cont, {:ok, offset, buf}}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+
+    with {:ok, offset, buf} <- result do
+      put_chunk(upload, buf, offset, offset + byte_size(buf), 1)
+    end
+  end
+
+  defp send_full_chunks(upload, offset, buf) when byte_size(buf) > @upload_chunk do
+    <<chunk::binary-size(@upload_chunk), rest::binary>> = buf
+
+    with {:ok, :incomplete} <- put_chunk(upload, chunk, offset, nil, 1) do
+      send_full_chunks(upload, offset + @upload_chunk, rest)
+    end
+  end
+
+  defp send_full_chunks(_upload, offset, buf), do: {:ok, offset, buf}
+
+  # Sends `chunk` (starting at byte `offset`) to the session. `total` is nil
+  # for intermediate chunks. Drive may persist only part of a chunk (it
+  # reports how much in the Range header), and a dropped connection or 5xx
+  # leaves it unclear what arrived — both are resolved by asking the session
+  # how far it got and resending the rest.
+  defp put_chunk(upload, chunk, offset, total, attempt) do
+    last = offset + byte_size(chunk) - 1
+    range = if byte_size(chunk) == 0, do: "*", else: "#{offset}-#{last}"
+
+    case session_put(upload, chunk, "bytes #{range}/#{total || "*"}") do
+      {:ok, %{status: status, body: body}} when status in 200..201 and total != nil ->
+        notify(upload.on_progress, total)
+        {:ok, body}
+
+      {:ok, %{status: 308} = resp} ->
+        resend_rest(upload, chunk, offset, total, committed(resp), attempt)
+
+      {:ok, %{status: 404}} ->
+        {:error, "Google Drive upload session expired — run the push again"}
+
+      {:ok, %{status: status} = resp} when status >= 500 or status == 429 ->
+        retry_chunk(upload, chunk, offset, total, attempt, "(#{status}): #{inspect(resp.body)}")
+
+      {:ok, %{status: status, body: body}} ->
+        {:error, "Google Drive upload failed (#{status}): #{inspect(body)}"}
+
+      {:error, reason} ->
+        retry_chunk(upload, chunk, offset, total, attempt, inspect(reason))
+    end
+  end
+
+  defp resend_rest(upload, chunk, offset, total, committed, attempt) do
+    sent = committed - offset
+
+    cond do
+      sent >= byte_size(chunk) and total == nil ->
+        notify(upload.on_progress, committed)
+        {:ok, :incomplete}
+
+      sent >= 0 and sent <= byte_size(chunk) ->
+        rest = binary_part(chunk, sent, byte_size(chunk) - sent)
+        put_chunk(upload, rest, committed, total, attempt)
+
+      true ->
+        {:error, "Google Drive upload went out of sync (server has #{committed} bytes)"}
+    end
+  end
+
+  defp retry_chunk(_upload, _chunk, _offset, _total, attempt, detail)
+       when attempt >= @upload_attempts do
+    {:error, "Google Drive upload failed after #{attempt} attempts: #{detail}"}
+  end
+
+  defp retry_chunk(upload, chunk, offset, total, attempt, _detail) do
+    Process.sleep(1000 * 2 ** (attempt - 1))
+
+    # Ask the session what it has before resending.
+    case session_put(upload, <<>>, "bytes */#{total || "*"}") do
+      {:ok, %{status: status, body: body}} when status in 200..201 and total != nil ->
+        {:ok, body}
+
+      {:ok, %{status: 308} = resp} ->
+        resend_rest(upload, chunk, offset, total, committed(resp), attempt + 1)
+
+      _ ->
+        put_chunk(upload, chunk, offset, total, attempt + 1)
+    end
+  end
+
+  # `redirect: false` because Drive answers intermediate chunks with
+  # "308 Resume Incomplete", which Req would otherwise try to follow.
+  defp session_put(upload, chunk, content_range) do
+    headers = [
+      {"authorization", "Bearer #{upload.token}"},
+      {"content-range", content_range}
+    ]
+
+    Req.put(
+      upload.session,
+      [headers: headers, body: chunk, redirect: false, retry: false] ++ @transfer_opts
+    )
+  end
+
+  # "Range: bytes=0-N" means bytes 0..N are persisted; no header means none.
+  defp committed(resp) do
+    with ["bytes=" <> range | _] <- Req.Response.get_header(resp, "range"),
+         [_, last] <- String.split(range, "-"),
+         {last, ""} <- Integer.parse(last) do
+      last + 1
+    else
+      _ -> 0
     end
   end
 
@@ -408,24 +593,6 @@ defmodule EncryptDecryptTool.GoogleDrive do
       nil -> %{name: name}
       list -> %{name: name, parents: list}
     end
-  end
-
-  defp multipart_related_body(metadata_json, file_data, boundary) do
-    IO.iodata_to_binary([
-      "--",
-      boundary,
-      "\r\n",
-      "Content-Type: application/json; charset=UTF-8\r\n\r\n",
-      metadata_json,
-      "\r\n--",
-      boundary,
-      "\r\n",
-      "Content-Type: application/octet-stream\r\n\r\n",
-      file_data,
-      "\r\n--",
-      boundary,
-      "--"
-    ])
   end
 
   defp share_with_anyone(token, file_id) do

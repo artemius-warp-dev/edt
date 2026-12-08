@@ -134,6 +134,73 @@ defmodule EncryptDecryptTool.Config do
   def default_password(project_dir \\ nil),
     do: get(merged(project_dir), :password, "EDT_PASSWORD")
 
+  @doc """
+  `key`'s value from the config files only (project, then user), ignoring
+  env vars — what a background service, which doesn't inherit this
+  shell's environment, would actually see. `nil` if unset or empty.
+  """
+  def stored_setting(project_dir, key) do
+    case Map.get(merged(project_dir), key) do
+      "" -> nil
+      value -> value
+    end
+  end
+
+  @doc """
+  `false` when `EDT_NONINTERACTIVE` is set (`1`/`true`), as the scheduled
+  service does: nothing may then prompt or wait on a browser.
+  """
+  def interactive?, do: System.get_env("EDT_NONINTERACTIVE") not in ["1", "true"]
+
+  @doc """
+  Absolute path of the `edt` executable that is running, for a service to
+  call: `EDT_SELF` (exported by the release/standalone wrappers), else the
+  escript's own path. `nil` when neither applies (e.g. under `mix run`).
+  """
+  def executable_path do
+    case System.get_env("EDT_SELF") do
+      nil -> escript_path()
+      self -> Path.expand(self)
+    end
+  end
+
+  defp escript_path do
+    path = List.to_string(:escript.script_name())
+    if File.regular?(path), do: Path.expand(path)
+  rescue
+    _ -> nil
+  end
+
+  @doc """
+  Environment a scheduled service needs to behave like this shell: `PATH`
+  (an escript needs `escript` on it, which may live in a version manager's
+  dir the systemd user manager doesn't know) plus the `EDT_*` locations
+  that are set. Secrets such as `EDT_PASSWORD` are deliberately left out.
+  """
+  def service_environment do
+    for name <- ["PATH", "EDT_CONFIG_FILE", "EDT_CACHE_DIR"],
+        value = System.get_env(name),
+        do: {name, value}
+  end
+
+  @doc "Where systemd looks for user units: `$XDG_CONFIG_HOME/systemd/user`."
+  def systemd_user_dir do
+    base = System.get_env("XDG_CONFIG_HOME") || Path.expand("~/.config")
+    Path.join(base, "systemd/user")
+  end
+
+  @doc "Where edt keeps scratch data: `EDT_CACHE_DIR`, else `~/.cache/edt`."
+  def cache_dir, do: System.get_env("EDT_CACHE_DIR") || Path.expand("~/.cache/edt")
+
+  @doc """
+  Git remote URL `push`/`pull` store the encrypted archive in instead of
+  Google Drive (e.g. `git@github.com:me/vault.git`), `nil` if unset.
+  """
+  def git_remote(project_dir \\ nil), do: get(merged(project_dir), :git_remote, "EDT_GIT_REMOTE")
+
+  @doc "Branch of `git_remote/1` to use, `nil` if unset (callers default it)."
+  def git_branch(project_dir \\ nil), do: get(merged(project_dir), :git_branch, "EDT_GIT_BRANCH")
+
   @doc "Google Drive OAuth settings + destination folder. Missing fields are `nil`."
   def google_drive_settings(project_dir \\ nil) do
     f = merged(project_dir)

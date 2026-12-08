@@ -6,7 +6,7 @@ A console tool for a git-like workflow without a git host: `push` encrypts a
 folder and uploads it to your own Google Drive; `pull` downloads, decrypts,
 and unpacks it back. Just your Drive account and a password only you know.
 
-Built on Erlang/Elixir built-ins (`:zip`, `:crypto` — AES-256-GCM +
+Built on Erlang/Elixir built-ins (`:zlib`, `:zip`, `:crypto` — AES-256-GCM +
 PBKDF2-HMAC-SHA256), [Swoosh](https://hexdocs.pm/swoosh)/[gen_smtp](https://hexdocs.pm/gen_smtp)
 for an optional "email me a download link" step, and the generated
 [`GoogleApi.Drive`](https://github.com/googleapis/elixir-google-api) client.
@@ -56,15 +56,20 @@ edt encrypt  FILE [--out FILE.enc] [--password PASS]
 edt decrypt  FILE.enc [--out FILE] [--password PASS]
 edt drive-auth [--client-id ID --client-secret SECRET] [--port PORT]
 edt push  --dir DIR [--folder FOLDER_ID] [--file-id ID] [--password PASS]
-          [--to EMAIL] [--subject S] [--keep]
-edt pull  --dir DIR [--name NAME | --file-id ID] [--password PASS] [--keep]
+          [--to EMAIL] [--subject S] [--if-changed]
+edt pull  --dir DIR [--name NAME | --file-id ID] [--password PASS]
+edt push  --dir DIR --git REMOTE_URL [--branch B] [--password PASS] [--if-changed]
+edt pull  --dir DIR --git REMOTE_URL [--branch B] [--password PASS]
+edt schedule   --dir DIR [--every 1h | --on-calendar SPEC] [--bin PATH]
+edt unschedule --dir DIR
+edt schedules
 ```
 
 `drive-auth` is one-time setup (below). Day-to-day loop:
 
 ```bash
 cd ~/Documents/some-project
-edt push --dir .    # first time: zips, encrypts, uploads
+edt push --dir .    # first time: packs, encrypts, uploads
 edt push --dir .    # later pushes update that same Drive file in place
 edt pull --dir .    # downloads, decrypts, unpacks back over the folder
 ```
@@ -73,10 +78,128 @@ edt pull --dir .    # downloads, decrypts, unpacks back over the folder
 auto-managed `.edt-drive.exs` inside it (like `.git/` remembering a remote).
 A different/fresh directory has none yet, so bootstrap it with `--file-id`
 (from a share link or what `push` printed) or `--name` (what `push` named
-it, usually `<dir-basename>.zip.enc`).
+it, usually `<dir-basename>.tar.gz.enc`; a bare `--name proj` also finds
+an older `proj.zip.enc`).
+
+`push` and `pull` stream: the folder is packed (tar + gzip), encrypted and
+uploaded in one pass, and `pull` decrypts and unpacks while downloading.
+No archive is written to local disk, and memory stays around 20 MB
+whatever the folder size. Details:
+
+- `push` uses Drive's resumable upload. A dropped connection or a 5xx is
+  retried from where Drive left off. If the push fails or is interrupted,
+  the upload is never finalized, so the existing Drive file is unchanged.
+- `pull` writes each file to `NAME.edt-partial` and renames it into place
+  only once it's complete. A wrong password fails on the first chunk,
+  before anything is written. A download cut off midway (or tampered
+  with) fails too, but can leave the files before that point restored.
+- Archives pushed before streaming existed (`.zip.enc`) still `pull`, but
+  are spooled to a temp file first, because zip keeps its index at the end.
+  The next `push` replaces the file with a `.tar.gz.enc` (same Drive file,
+  renamed). The local `pack`/`unpack` commands still produce/read zip.
 
 Pass `--to EMAIL` on `push` to also share the file and email that link —
 useful for handing someone a copy past Gmail's ~25MB attachment cap.
+
+## Pushing to a private GitHub repo (or any git remote)
+
+Instead of Google Drive, `push`/`pull` can store the encrypted archive in a
+git repository. They use your system `git` and the credentials it already
+has (SSH key, `gh auth setup-git`, a credential helper). No Google setup
+is needed.
+
+```bash
+# one-time: create an empty private repo, e.g. `gh repo create vault --private`
+edt push ~/code/my-project --git git@github.com:me/vault.git
+edt push ~/code/my-project                 # remote remembered in .edt-drive.exs
+edt pull ~/elsewhere/my-project --git git@github.com:me/vault.git
+```
+
+- **What lands on GitHub:** files named `edt-part-00000`, `edt-part-00001`,
+  ... holding the same AES-256-GCM ciphertext a Drive push uploads, split
+  into 48 MiB parts (GitHub warns at 50 MB and rejects files over 100 MB).
+  File names, contents and directory layout are inside the ciphertext.
+  GitHub can see the repo/branch name, the total size, and when you push.
+- **One snapshot, no history:** every push is a single parentless commit,
+  force-pushed over the branch. Ciphertext doesn't delta-compress, so
+  keeping old versions would grow the repo by the full archive size on
+  every push. For versions, use separate branches or repos.
+- **Several projects in one repo:** give each a branch, e.g.
+  `--branch my-project`. The default is `main`. A remembered remote also
+  remembers its branch.
+- **Choosing the backend:** `--git URL` > `EDT_GIT_REMOTE` > `git_remote`
+  in a config file > the remote remembered from the last git push/pull of
+  that directory. If none is set, Drive is used. `--drive` forces Drive for
+  a directory that has a remembered git remote. `--to`, `--folder` and
+  `--file-id` are Drive-only.
+- **Disk use:** the plaintext never touches disk. The ciphertext goes
+  through a temporary bare repo under `~/.cache/edt` (or `$EDT_CACHE_DIR`),
+  deleted after each push/pull. It needs free space about the size of the
+  archive. Memory stays at about one part.
+- **Background pushes** (`edt schedule`) to a git remote need only the
+  password in a config file. They also need git auth that works without a
+  prompt: an SSH key without a passphrase (a GitHub deploy key with write
+  access is a good fit) or a stored credential helper. A key held only in
+  your desktop's ssh-agent isn't visible to the systemd user service.
+
+### Post-quantum note
+
+The archive is encrypted with a symmetric key derived from your password
+(AES-256-GCM, PBKDF2-HMAC-SHA256). There's no public-key step for a
+quantum computer to break. Grover's algorithm only halves AES-256's
+strength, to about 128 bits. Data stored on GitHub is long-lived and
+copied into forks, caches and backups, so in practice its security comes
+down to the **password**. Use a long random one and keep `kdf_iterations`
+at 600,000 or higher.
+
+## Background pushes (systemd)
+
+`edt schedule` sets up a systemd **user** timer that pushes a folder
+periodically. No root is needed.
+
+```bash
+edt schedule --dir ~/Documents/some-project                  # every hour (default)
+edt schedule --dir ~/Documents/some-project --every 30min
+edt schedule --dir ~/Documents/some-project --on-calendar "*-*-* 03:00"
+edt schedules                                               # list them
+edt unschedule --dir ~/Documents/some-project
+```
+
+It writes `edt-push-<dir>-<hash>.service` and `.timer` into
+`~/.config/systemd/user/` and enables the timer. Re-running `schedule`
+for the same folder replaces its schedule. The output shows the
+`journalctl`/`systemctl` commands for logs, the next run time, and
+running it immediately.
+
+How it behaves:
+
+- The service runs `edt push --dir DIR --if-changed`. If nothing in the
+  folder changed since the last successful push (same paths, sizes, mtimes
+  and modes), it exits at once without touching the network. A plain
+  `edt push` always uploads.
+- `--every` counts from the end of the previous run, so a slow push
+  doesn't eat into the gap. systemd never starts a run while the previous
+  one is still going. `--on-calendar` runs missed while the machine was off
+  happen at the next boot.
+- The service sets `EDT_NONINTERACTIVE=1`. With it, `edt` never prompts:
+  a missing password or expired Google authorization fails into the
+  journal, with a message to run `edt drive-auth` by hand.
+  (You can set `EDT_NONINTERACTIVE=1` yourself for cron/CI too.)
+- A service doesn't inherit your shell's environment. So `schedule`
+  refuses unless `password` and the `google_*` settings are in a config
+  **file** (the folder's `.edt.exs` or the user config; `chmod 600` it),
+  not only in `EDT_*` env vars. Other per-folder settings (`exclude`, `to`,
+  `subject`, `google_drive_folder_id`) are read from those files the same
+  way.
+- User timers only run while you're logged in. On a server, or to keep
+  them running after logout/reboot, run `sudo loginctl enable-linger $USER`
+  (`schedule` reminds you when it's off).
+- The unit calls the same `edt` binary you ran `schedule` with: the
+  escript, `edt-standalone`, or a release's `bin/edt` (pass `--bin` to
+  override). If you move or rebuild it elsewhere, run `schedule` again.
+  For an escript, your current `PATH` is saved into the unit so
+  `escript` is found.
+- No systemd? `schedule` prints an equivalent crontab line instead.
 
 ## Setting up Google Drive access
 
@@ -109,7 +232,7 @@ One-time, per person (not per project).
 3. **Re-authorizing is automatic.** If Google rejects the saved token
    (`invalid_grant` — revoked, or expired), `push`/`pull` run the same
    browser flow, save the new token, and carry on; `push` checks this
-   before packing, so you don't wait through zip+encrypt first. To redo it
+   before packing, so the upload doesn't die after a long pack+encrypt. To redo it
    by hand, `edt drive-auth` with no flags reuses the saved client ID/secret.
 
    While the consent screen is in **Testing** status, Google expires the
@@ -138,15 +261,17 @@ AES-256-GCM with a PBKDF2-HMAC-SHA256 key (600,000 iterations, OWASP's 2023
 floor). CPU-hard, not memory-hard — Argon2id would be the upgrade if that
 ever matters, at the cost of a NIF dependency.
 
-Files are sealed in 4 MiB chunks (`EDT2` format, see `crypto.ex`), streamed
-from and to disk, so there's no size limit and memory use stays flat. Older
-single-shot `EDT1` files still decrypt, but an older `edt` binary can't
-decrypt `EDT2`, so upgrade every machine you `pull` on.
+Files are sealed in 4 MiB chunks (`EDT2` format, see `crypto.ex`), produced
+and consumed incrementally, so there's no size limit and memory use stays
+flat. Older
+single-shot `EDT1` files still decrypt. An older `edt` binary can't
+decrypt `EDT2` or unpack a streamed `.tar.gz.enc` push, so upgrade every
+machine you `pull` on.
 
 ## Config
 
 Every setting (`smtp_*`, `kdf_iterations`, `exclude`, `to`, `subject`,
-`google_*`) resolves as: **env var > project config file > user config file
+`google_*`, `git_remote`, `git_branch`) resolves as: **env var > project config file > user config file
 > built-in default**. CLI flags always win.
 
 - **Project file** — `.edt.exs` at the root of `--dir` (only `pack`/
@@ -171,7 +296,9 @@ Both are a plain Elixir file evaluating to a map:
   google_client_id: "...",
   google_client_secret: "...",
   google_refresh_token: "...",
-  google_drive_folder_id: "..."
+  google_drive_folder_id: "...",
+  git_remote: "git@github.com:me/vault.git",   # push/pull to git instead of Drive
+  git_branch: "my-project"                     # default "main"
 }
 ```
 
@@ -181,7 +308,7 @@ and if they live inside a git repo, gitignore them.
 ## Excluding files from pack/push
 
 No default exclude list — set one before running `push` on a real project,
-or it zips everything under `--dir`, `deps`/`_build`/`.git` included.
+or it packs everything under `--dir`, `deps`/`_build`/`.git` included.
 Patterns are globs relative to `--dir`:
 
 - No `/` (e.g. `"deps"`) — matches that basename at any depth.
@@ -192,8 +319,8 @@ Patterns are globs relative to `--dir`:
 
 ## Notes and limits
 
-- Whole file loaded into memory for one multipart request — fine for
-  multi-hundred-MB archives; no chunked/resumable upload for multi-GB ones.
+- Only regular files are packed (symlinked files are followed and stored
+  as files); empty directories aren't kept. File modes and mtimes are.
 - `push --to` shares the file as "anyone with the link" — deliberate, since
   the file is opaque ciphertext and the password is the real access control.
 - Scope requested is `drive.file` (files this app creates only), not the
